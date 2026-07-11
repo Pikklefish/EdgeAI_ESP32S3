@@ -1,0 +1,9 @@
+## IDF Component Manager Manifest
+## This pulls in espressif/esp32-camera from the component registry.
+## After adding this file, run:  idf.py update-dependencies
+
+dependencies:
+  espressif/esp32-camera:
+    version: ">=2.0.4"
+  idf:
+    version: ">=5.0"

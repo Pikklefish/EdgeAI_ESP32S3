@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+    <meta charset='UTF-8'>
+    <meta name='viewport' content='width=device-width,initial-scale=1'>
+    <title>ESP32-S3 Camera</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { 
+            background: #1a1a2e; color: #eee; font-family: system-ui, sans-serif;
+            display: flex; flex-direction: column; align-items: center; 
+            padding: 24px; min-height: 100vh;
+        }
+        h1 { font-size: 1.4rem; margin-bottom: 16px; color: #a0c4ff; }
+        #cam { 
+            width: 100%; max-width: 640px; border: 2px solid #333; 
+            border-radius: 8px; background: #000; display: block; 
+        }
+        p { margin-top: 10px; font-size: .8rem; color: #666; }
+    </style>
+</head>
+<body>
+    <h1>&#128247; ESP32-S3 Live Feed</h1>
+    <img id='cam' src='/stream' alt='camera stream'/>
+    <p>Stream: <a href='/stream' style='color:#a0c4ff'>/stream</a></p>
+</body>
+</html>

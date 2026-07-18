@@ -76,4 +76,4 @@ esp_err_t wifi_manager_init(void)
         ESP_LOGE(TAG, "Failed to connect to SSID: %s", WIFI_SSID);
         return ESP_FAIL;
     }
-}
+} 

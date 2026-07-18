@@ -44,7 +44,7 @@ esp_err_t camera_hw_init(void)
         .xclk_freq_hz  = 10000000,
         .ledc_timer    = LEDC_TIMER_0,
         .ledc_channel  = LEDC_CHANNEL_0,
-        .pixel_format  = PIXFORMAT_JPEG,
+        .pixel_format  = PIXFORMAT_RGB565,
         .frame_size    = FRAMESIZE_QVGA,
         .jpeg_quality  = 10,
         .fb_count      = 2,

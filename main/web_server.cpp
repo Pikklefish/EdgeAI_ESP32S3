@@ -9,6 +9,13 @@
 
 #include "img_converters.h"
 
+#include "image_util.hpp" // This contains the drawing functions
+
+//RTOS includes
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"        
+
 static const char *TAG = "web_server";
 
 #define MJPEG_BOUNDARY      "mjpegframe"
@@ -20,6 +27,105 @@ static const char *TAG = "web_server";
 extern const uint8_t index_html_start[] asm("_binary_index_html_start");
 extern const uint8_t index_html_end[]   asm("_binary_index_html_end");
 
+
+
+//--------------------------
+//FreeRTOS queues/global state defined
+//--------------------------
+QueueHandle_t camera_to_ai_queue = NULL;  //pointer to reference FreeRTOS queues
+QueueHandle_t ai_to_web_queue = NULL;
+
+// Global pointer for the AI model
+HumanFaceDetect *detect_model = nullptr;
+
+
+
+//--------------------------
+// Task1: Camera Capture Producer (FreeRTOS task)
+//--------------------------
+static void camera_capture_task(void *pvParameters)
+{
+    camera_fb_t *fb = NULL;
+    ESP_LOGI(TAG, "Camera Capture Task Started.");
+    
+    while(true)
+    {
+        //1. Pull the lastest camera frame (DMA/PSRAM)
+        fb = esp_camera_fb_get();
+        if(!fb)
+        {
+            ESP_LOGE(TAG, "Camera capture failed. Retrying ... ");
+            vTaskDelay(pdMS_TO_TICKS(100)); // Yield to prevent watchdog crash
+            continue;
+        }
+
+        //2. Attempt to push frame pointer into AI queue
+        //non-blocking timeout method (immediately free up space if AI queue busy)
+        if(xQueueSend(camera_to_ai_queue, &fb, 0) != pdTRUE)
+        {
+            //if AI queue full return the Camera frame buffer to be overwritten with a new frame
+            // this keeps the buffer free and the feed live (hoever the feed will get choppy)
+            esp_camera_fb_return(fb); //returned and overwritten: garbage collection protocol
+        }
+    }
+}
+
+
+//--------------------------
+// Task2: AI Node Processing (FreeRTOS task)
+//--------------------------
+
+static void ai_processing_task(void *pvParameters)
+{
+    camera_fb_t *fb = NULL;
+    ESP_LOGI(TAG, "AI Processing Task Started.");
+
+    while(true)
+    {
+        //1. wait for frames from camera task (indefinitely)
+        if(xQueueReceive(camera_to_ai_queue, &fb,portMAX_DELAY) == pdTRUE)
+        {
+            //2. Wrap the camera memory buffer in AI's imagge structure
+            dl::image::img_t img = {
+                .data = (uint8_t *)fb->buf,
+                .width = (uint16_t)fb->width,
+                .height = (uint16_t)fb->height,
+                .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE // Little Endian
+            };
+            
+            //3. Run the face detection model
+            auto results = detect_model->run(img);
+
+            ESP_LOGI(TAG, "Detected %d face(s)", results.size());
+
+            //4. Draw boundary boxesdirectyl onto the frame buffer
+            if(results.size()>0)
+            {
+                //iterate through every face detected in current frame
+                for(const auto &prediction : results)
+                {
+                    ESP_LOGI(TAG, "  box: [%d, %d, %d, %d]", 
+                    prediction.box[0], prediction.box[1], 
+                    prediction.box[2], prediction.box[3]);
+
+                    image::draw_bounding_box((uint16_t *)fb->buf, fb->width, fb->height, 
+                                            prediction.box, 0xF800);
+                }
+            }
+
+            //5. Push annotated image to the web server queue
+            // non-blocking timeout method used
+            if(xQueueSend(ai_to_web_queue, &fb, 0) != pdTRUE)
+            {
+                esp_camera_fb_return(fb); //critical: garbage collection protocol
+            }
+        }
+    }
+}
+
+
+
+
 static esp_err_t index_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
@@ -28,6 +134,10 @@ static esp_err_t index_handler(httpd_req_t *req)
     return httpd_resp_send(req, (const char *)index_html_start, index_html_size);
 }
 
+
+//--------------------------
+//Sending the images to web http
+//--------------------------
 static esp_err_t stream_handler(httpd_req_t *req)
 {
     camera_fb_t *fb = NULL;
@@ -39,78 +149,85 @@ static esp_err_t stream_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
     httpd_resp_set_hdr(req, "Pragma", "no-cache");
 
-    ESP_LOGI(TAG, "MJPEG stream started. Loading AI model . . .");
+    ESP_LOGI(TAG, "Client connected to MJPEG stream.");
 
-    //Human Face detection model load
-    HumanFaceDetect *detect = new HumanFaceDetect;
-    if(detect == nullptr)
+    while(true)
     {
-        ESP_LOGE(TAG, "Failed to load HumanFaceDetection model. Out of PSRAM memory!");
-        return ESP_FAIL;
+        //1. Wait for the frame from AI task
+        // wait indef (portMAX)
+        if (xQueueReceive(ai_to_web_queue, &fb, portMAX_DELAY) == pdTRUE)
+        {
+            //2. Compress from RBG565 to JPEG
+            uint8_t *jpeg_buf = NULL;
+            size_t jpeg_len = 0;
+            bool jpeg_converted = frame2jpg(fb, 80, &jpeg_buf, &jpeg_len);
+            
+            if (!jpeg_converted) {
+                ESP_LOGE(TAG, "JPEG compression failed");
+                esp_camera_fb_return(fb); // critical: garbage collection, free up buffer
+                res = ESP_FAIL;
+                break;
+            }
+
+            //3. Send the HTTP multipart boundaries and JPEG Data
+            res = httpd_resp_send_chunk(req, MJPEG_BOUNDARY_STR, sizeof(MJPEG_BOUNDARY_STR) - 1);
+            if (res == ESP_OK) {
+                int hlen = snprintf(hdr_buf, sizeof(hdr_buf), MJPEG_PART_HDR, jpeg_len);
+                res = httpd_resp_send_chunk(req, hdr_buf, hlen);
+            }
+            if (res == ESP_OK) {
+                res = httpd_resp_send_chunk(req, (const char *)jpeg_buf, jpeg_len);
+            }
+
+            //4. Memory Cleanup
+            free(jpeg_buf); //free the heap allocated by frame2jpeg
+            esp_camera_fb_return(fb); //return memory back to camera
+
+
+            //5. client disconnection error check
+            if (res != ESP_OK) {
+                ESP_LOGI(TAG, "Client disconnected or network send failed.");
+                break;
+            }
+        }
     }
-    ESP_LOGI(TAG, "HumandFaceDetect model loaded OK!");
-
-    while (true) {
-        fb = esp_camera_fb_get();
-        if (!fb) {
-            ESP_LOGE(TAG, "Camera capture failed");
-            res = ESP_FAIL;
-            break;
-        }
-
-        //Wrap the camera memory buffer in AI's imagge structure
-        dl::image::img_t img = {
-            .data = (uint8_t *)fb->buf,
-            .width = (uint16_t)fb->width,
-            .height = (uint16_t)fb->height,
-            .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE // Little Endian
-        };
-
-        //Pass the image into the neural network
-        auto results = detect->run(img);
-
-        if (results.size() > 0) {
-            ESP_LOGI(TAG, "FACE DETECTED! Count: %d", results.size());
-        }
-        
-        // 1. Compress the raw RGB frame into a software JPEG
-        uint8_t *jpeg_buf = NULL;
-        size_t jpeg_len = 0;
-        bool jpeg_converted = frame2jpg(fb, 80, &jpeg_buf, &jpeg_len); // 80 is the JPEG quality (0-100)
-
-        if (!jpeg_converted) {
-            ESP_LOGE(TAG, "Software JPEG compression failed");
-            esp_camera_fb_return(fb);
-            res = ESP_FAIL;
-            break;
-        }
-
-        // 2. Send the boundary line
-        res = httpd_resp_send_chunk(req, MJPEG_BOUNDARY_STR, sizeof(MJPEG_BOUNDARY_STR) - 1);
-        if (res != ESP_OK) { free(jpeg_buf); esp_camera_fb_return(fb); break; }
-
-        // 3. Send the size of the newly created JPEG (NOT fb->len)
-        int hlen = snprintf(hdr_buf, sizeof(hdr_buf), MJPEG_PART_HDR, jpeg_len);
-        res = httpd_resp_send_chunk(req, hdr_buf, hlen);
-        if (res != ESP_OK) { free(jpeg_buf); esp_camera_fb_return(fb); break; }
-
-        // 4. Send the actual JPEG data over WiFi
-        res = httpd_resp_send_chunk(req, (const char *)jpeg_buf, jpeg_len);
-        
-        // 5. CRITICAL: Free BOTH blocks of memory
-        free(jpeg_buf);            // Free the software-compressed JPEG
-        esp_camera_fb_return(fb);  // Free the hardware-generated raw frame
-        fb = NULL;
-
-        if (res != ESP_OK) break;
-    }
-    delete detect; //clear AI model PSRAM
-    ESP_LOGI(TAG, "Stream ended AI Model cleared");
     return res;
 }
 
+
+
 esp_err_t web_server_start(void)
 {
+    //--------------------------
+    //1. Init queue
+    //--------------------------
+    camera_to_ai_queue = xQueueCreate(2, sizeof(camera_fb_t *));  //dynamic allocation
+    ai_to_web_queue = xQueueCreate(2, sizeof(camera_fb_t *));
+    
+    //Check Errors in Queue
+    if (camera_to_ai_queue == NULL || ai_to_web_queue == NULL )
+    {
+        ESP_LOGE(TAG, "Failed to create FreeRTOS queues");
+        return ESP_FAIL;
+    }
+
+    //--------------------------
+    //2. Init AI model
+    //--------------------------
+    ESP_LOGI(TAG, "Loading HumanFaceDetect model into PSRAM...");
+    detect_model = new HumanFaceDetect();
+    //check model ptr error
+    if(detect_model == nullptr)
+    {
+        ESP_LOGE(TAG, "Failed to allocate AI MODEL. OUT OF MEMORY! . . .");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "AI MODEL loaded successfully.");
+    
+
+    //--------------------------
+    //3. Init HTTP
+    //--------------------------
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.stack_size  = 8192; 
@@ -138,5 +255,19 @@ esp_err_t web_server_start(void)
     httpd_register_uri_handler(server, &stream_uri);
     
     ESP_LOGI(TAG, "HTTP server listening on port %d", config.server_port);
+
+
+    //--------------------------
+    //4. FreeRTOS task launch
+    //--------------------------
+    // Launch Phase 2 Task (Camera Producer)
+    // Priority 5 (High), Pinned to Core 0 to stay with hardware interrupts
+    xTaskCreatePinnedToCore(camera_capture_task, "cam_task", 4096, NULL, 5, NULL, 0);
+
+    // Launch Phase 3 Task (AI Worker)
+    // Priority 4 (Medium), Pinned to Core 1 to isolate heavy math from the WiFi stack
+    xTaskCreatePinnedToCore(ai_processing_task, "ai_task", 8192, NULL, 4, NULL, 1);
+
+
     return ESP_OK;
 }

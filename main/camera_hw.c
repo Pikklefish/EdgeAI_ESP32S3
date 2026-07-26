@@ -66,7 +66,7 @@ esp_err_t camera_hw_init(void)
     }
     s->set_brightness(s, 1);
     s->set_saturation(s, 0);
-    s->set_ae_level(s, -3);
+    s->set_ae_level(s, 0);
 
     ESP_LOGI(TAG, "Camera hardware initialized successfully");
     return ESP_OK;

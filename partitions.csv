@@ -3,8 +3,8 @@
 # App region:  3.75 MB (enough for camera + face detection later)
 #
 # Name,   Type, SubType, Offset,  Size, Flags
-nvs,      data, nvs,     ,        0x4000,
-otadata,  data, ota,     ,        0x2000,
-phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        4M,
-coredump, data, coredump, ,       0x10000,
+nvs,      data, nvs,     0x9000,  0x4000,
+otadata,  data, ota,     0xD000,  0x2000,
+phy_init, data, phy,     0xF000,  0x1000,
+factory,  app,  factory, 0x10000, 4M,
+coredump, data, coredump,0x410000, 0x10000,

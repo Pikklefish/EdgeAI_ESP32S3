@@ -14,7 +14,9 @@
 //RTOS includes
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
-#include "freertos/task.h"        
+#include "freertos/task.h"    
+
+using namespace std;
 
 static const char *TAG = "web_server";
 
@@ -47,6 +49,13 @@ static void camera_capture_task(void *pvParameters)
 {
     camera_fb_t *fb = NULL;
     ESP_LOGI(TAG, "Camera Capture Task Started.");
+
+    //---------------------------------------
+    //Dropped frame tracking          
+    //---------------------------------------
+    static int frames_dropped = 0;
+    static int frames_captured = 0;
+
     
     while(true)
     {
@@ -59,13 +68,31 @@ static void camera_capture_task(void *pvParameters)
             continue;
         }
 
+        //--Stat collection ------
+        frames_captured++;
+        //------------------------
+
+
         //2. Attempt to push frame pointer into AI queue
         //non-blocking timeout method (immediately free up space if AI queue busy)
         if(xQueueSend(camera_to_ai_queue, &fb, 0) != pdTRUE)
         {
+            //--Stat collection ------
+            frames_dropped++;
+            //------------------------
+
             //if AI queue full return the Camera frame buffer to be overwritten with a new frame
             // this keeps the buffer free and the feed live (hoever the feed will get choppy)
+            
             esp_camera_fb_return(fb); //returned and overwritten: garbage collection protocol
+
+
+            // periodic log to see the trend
+            if (frames_dropped % 50 == 0) {
+                ESP_LOGW(TAG, "Frames dropped (queue full): %d / %d captured (%.1f%%)",
+                         frames_dropped, frames_captured,
+                         100.0f * frames_dropped / frames_captured);
+            }
         }
     }
 }
@@ -80,6 +107,21 @@ static void ai_processing_task(void *pvParameters)
     camera_fb_t *fb = NULL;
     ESP_LOGI(TAG, "AI Processing Task Started.");
 
+    //---------------------------------------
+    //Save most recent face detection frame 
+    //---------------------------------------
+    static vector<int> last_box;
+    static int miss_count =0;
+    constexpr int MAX_MISS_FRAMES = 5;
+
+
+    //---------------------------------------
+    //Detection rate tracking        
+    //---------------------------------------
+    static int total_frames = 0;
+    static int detected_frames = 0;
+
+
     while(true)
     {
         //1. wait for frames from camera task (indefinitely)
@@ -93,14 +135,37 @@ static void ai_processing_task(void *pvParameters)
                 .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE // Little Endian
             };
             
+            //---- AI inference time stat -----
+            int64_t t0 = esp_timer_get_time();
+            //---------------------------------
+            
             //3. Run the face detection model
             auto results = detect_model->run(img);
 
+            //---- AI inference time stat -----
+            int64_t inference_us = esp_timer_get_time() - t0;
+            ESP_LOGI(TAG, "Inference: %lld us", inference_us);
+            //---------------------------------
+
             ESP_LOGI(TAG, "Detected %d face(s)", results.size());
+            
+            //---------------------------------------
+            // Detection rate tracking 
+            
+            total_frames++;
+            if (results.size() > 0) detected_frames++;
+            if (total_frames % 100 == 0) {
+                ESP_LOGI(TAG, "Detection rate: %.1f%%", 100.0f * detected_frames / total_frames);
+            }
+            //---------------------------------------
+
 
             //4. Draw boundary boxesdirectyl onto the frame buffer
             if(results.size()>0)
             {
+                // Case 1. Save detected frame
+                last_box = results.front().box; //first element in results
+                miss_count = 0;
                 //iterate through every face detected in current frame
                 for(const auto &prediction : results)
                 {
@@ -111,6 +176,18 @@ static void ai_processing_task(void *pvParameters)
                     image::draw_bounding_box((uint16_t *)fb->buf, fb->width, fb->height, 
                                             prediction.box, 0xF800);
                 }
+            }
+            else if (!last_box.empty() && miss_count < MAX_MISS_FRAMES)
+            {
+                //Case 2. Use the latest frame detected
+                miss_count ++;
+                image::draw_bounding_box((uint16_t *)fb->buf, fb->width, fb->height,
+                                        last_box, 0xF800);
+            }
+            else
+            {
+                //Case 3. No face detected at all
+                last_box.clear();
             }
 
             //5. Push annotated image to the web server queue
@@ -143,6 +220,12 @@ static esp_err_t stream_handler(httpd_req_t *req)
     camera_fb_t *fb = NULL;
     esp_err_t res = ESP_OK;
     char hdr_buf[64];
+
+
+    //--FPS Tracking----
+    static int64_t last_log_time = 0;
+    static int frame_count = 0; 
+    //------------------
 
     httpd_resp_set_type(req, MJPEG_CONTENT_TYPE);
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -183,10 +266,22 @@ static esp_err_t stream_handler(httpd_req_t *req)
             free(jpeg_buf); //free the heap allocated by frame2jpeg
             esp_camera_fb_return(fb); //return memory back to camera
 
+            //---FPS Tracking-------
+            frame_count ++;
+            int64_t now = esp_timer_get_time();
+            if (now - last_log_time>=1000000) //1sec
+            {
+                float fps = frame_count / ((now - last_log_time)/1000000.0f );
+                ESP_LOGI(TAG, "Stream FPS: %.2f", fps);
+                frame_count = 0;
+                last_log_time = now;
+            }
+            //----------------------
+
 
             //5. client disconnection error check
             if (res != ESP_OK) {
-                ESP_LOGI(TAG, "Client disconnected or network send failed.");
+                ESP_LOGI(TAG, "Client disconnected (CONNECT TO NETWORK) OR network send FAILED.");
                 break;
             }
         }

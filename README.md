@@ -70,5 +70,46 @@ FreeRTOS
 
 ## Poor Face Detection Model problem
 * 1st try: made the camera brigther (no use)
-* 2nd try: switched from a default detection model (msr_s8_v1, mAP 0.367) to a better performing model (espdet_pico_224_224_face_s8_s3, mAP 0.504) reference (https://components.espressif.com/components/espressif/human_face_detect/versions/0.5.0/readme?language=en) 
+* 2nd try: switched from a default detection model (msr_s8_v1, mAP 0.367) to a better performing model (espdet_pico_224_224_face_s8_s3, mAP 0.504) reference (https://components.espressif.com/components/espressif/human_face_detect/versions/0.5.0/readme?language=en)
+
+
+## Performance
+
+Measured over a live 117-second session (300+ inference cycles) using 
+custom FreeRTOS runtime instrumentation.
+
+### Inference Latency
+- **Mean: ~237ms** per detection pass
+- Range: 230.3ms – 241.9ms
+- Low variance (±5ms) — inference cost is consistent regardless of 
+  whether a face is present in-frame
+
+### Streaming Throughput
+- **Mean: ~2.95 fps** end-to-end (capture → inference → JPEG encode → HTTP send)
+- Stable in the 2.85–3.02 fps band across the vast majority of samples
+- One transient stall observed (1.33 fps), self-recovered within ~1 second — 
+  flagged for future investigation (candidate causes: WiFi retransmission, 
+  GC-style pause)
+
+### Detection Reliability
+- Logged as a cumulative running average; analyzing it in 100-frame windows 
+  reveals a declining trend across the session:
+
+  | Frame range | Detection rate (that window) |
+  |---|---|
+  | 1–100   | 31.0% |
+  | 101–200 | 23.0% |
+  | 201–300 | 14.0% |
+
+- This decline was not visible from spot-checking log output — only 
+  surfaced by aggregating the raw data — and points to environmental 
+  drift (lighting change, subject positioning, or auto-exposure drift) 
+  as a likely cause, motivating future work on exposure locking and 
+  temporal box smoothing (implemented — see `MAX_MISS_FRAMES` logic).
+
+### Methodology
+Metrics collected via `esp_timer_get_time()` wrapped around inference 
+calls, periodic FPS sampling in the HTTP stream handler, and a rolling 
+detection counter — all logged through ESP-IDF's native logging system 
+and analyzed offline.
 
